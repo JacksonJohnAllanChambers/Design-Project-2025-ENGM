@@ -1,0 +1,101 @@
+#include <avr/io.h>
+#include <util/delay.h>
+
+// Function to initialize ADC
+void adc_init() {
+    // Set ADC reference voltage to AVCC
+    ADMUX = (1 << REFS0);
+    
+    // Enable ADC and set prescaler to 128
+    // 16MHz/128 = 125KHz ADC clock
+    ADCSRA = (1 << ADEN) | (1 << ADPS2) | (1 << ADPS1) | (1 << ADPS0);
+}
+
+// Function to initialize UART
+void uart_init() {
+    // Set baud rate to 9600
+    // For 16MHz clock, UBRR = 16000000/(16*9600) - 1 = 103
+    UBRR0H = 0;
+    UBRR0L = 103;
+    
+    // Enable transmitter and receiver
+    UCSR0B = (1 << TXEN0) | (1 << RXEN0);
+    
+    // Set frame format: 8 data bits, 1 stop bit
+    UCSR0C = (1 << UCSZ01) | (1 << UCSZ00);
+}
+
+// Function to send a byte over UART
+void uart_transmit(unsigned char data) {
+    // Wait for empty transmit buffer
+    while (!(UCSR0A & (1 << UDRE0)));
+    
+    // Put data into buffer
+    UDR0 = data;
+}
+
+// Function to send a string over UART
+void uart_print_string(const char* str) {
+    while (*str) {
+        uart_transmit(*str++);
+    }
+}
+
+// Function to read ADC value
+uint16_t adc_read(uint8_t channel) {
+    // Select ADC channel
+    ADMUX = (ADMUX & 0xF0) | (channel & 0x0F);
+    
+    // Start single conversion
+    ADCSRA |= (1 << ADSC);
+    
+    // Wait for conversion to complete
+    while (ADCSRA & (1 << ADSC));
+    
+    // Return ADC value
+    return ADC;
+}
+
+// Function to convert integer to string
+void int_to_string(uint16_t value, char* buffer) {
+    uint8_t i = 0;
+    char temp[6];
+    
+    // Convert to string (reverse order)
+    do {
+        temp[i++] = (value % 10) + '0';
+        value /= 10;
+    } while (value > 0);
+    
+    // Reverse the string
+    uint8_t j;
+    for (j = 0; j < i; j++) {
+        buffer[j] = temp[i - j - 1];
+    }
+    buffer[j] = '\0';
+}
+
+int main(void) {
+    char buffer[6];  // Buffer for converting numbers to string
+    
+    // Initialize ADC and UART
+    adc_init();
+    uart_init();
+    
+    while (1) {
+        // Read hall effect sensor on A0 (ADC channel 0)
+        uint16_t sensor_value = adc_read(0);
+        
+        // Convert value to string
+        int_to_string(sensor_value, buffer);
+        
+        // Send value over serial
+        uart_print_string(buffer);
+        uart_print_string("\r\n");  // New line
+        
+        // Delay 100ms between readings
+        _delay_ms(100);
+    }
+    
+    return 0;
+}

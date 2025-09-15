@@ -1,0 +1,221 @@
+#include <avr/io.h>
+#include <avr/interrupt.h>
+#include <avr/pgmspace.h>
+#include <util/delay.h>
+#include <stdlib.h>  // For abs() function
+#include <stdio.h>
+#include <math.h>
+#include "USART0.h"   // Include the USART0 header
+#include "Ultrasonic.h"
+
+// Create file pointer for printf functionality
+FILE *fio_0 = &usart0_Stream;
+
+// Pin definitions (non-ultrasonic pins only)
+#define ALERT_PIN   PD7    // First motion alert output pin
+#define ALERT_PIN2  PD6    // Second motion alert output pin on PD6
+#define CAL_BTN     PD4    // Calibration button pin
+
+// Constants
+#define THRESHOLD_CM 5      // Motion detection threshold in cm
+#define ALERT_DURATION 10000 // Alert duration in milliseconds (10 seconds)
+#define FSK_MARK_FREQ 1000    // Higher frequency in Hz
+#define FSK_SPACE_FREQ 500    // Lower frequency in Hz
+#define PWM_RESOLUTION 256     // 8-bit timer resolution
+#define FSK_SINE_STEPS 32      // Number of steps in our sine table
+
+// Global variables
+volatile uint16_t expected_distance = 0;
+volatile uint8_t calibrate_flag = 0;
+volatile uint32_t timer_count = 0;
+volatile uint8_t sine_table[FSK_SINE_STEPS]; // Sine lookup table
+volatile uint8_t sine_index = 0;             // Current position in sine table
+volatile uint8_t use_mark_freq = 1;          // Use mark (1) or space (0) frequency
+volatile uint8_t fsk_enabled = 0;            // Enable/disable FSK generation
+
+// Timer0 overflow interrupt
+ISR(TIMER0_OVF_vect) {
+    timer_count++;
+}
+
+// Button interrupt handler
+ISR(INT0_vect) {
+    static uint32_t last_interrupt_time = 0;
+    uint32_t interrupt_time = timer_count;
+    
+    // Debounce - ignore interrupts within 200ms
+    if (interrupt_time - last_interrupt_time > 200) {
+        calibrate_flag = 1;
+    }
+    last_interrupt_time = interrupt_time;
+}
+
+// Timer1 Compare Match A Interrupt for FSK generation
+ISR(TIMER1_COMPA_vect) {
+    if (fsk_enabled) {
+        // Set PWM duty cycle from sine table for PD7 only
+        OCR1A = sine_table[sine_index];
+        
+        // Move to next value in sine table
+        sine_index = (sine_index + 1) % FSK_SINE_STEPS;
+        
+        // Reconfigure timer based on current frequency
+        if (use_mark_freq) {
+            OCR1A = F_CPU / (FSK_MARK_FREQ * FSK_SINE_STEPS) - 1;
+        } else {
+            OCR1A = F_CPU / (FSK_SPACE_FREQ * FSK_SINE_STEPS) - 1;
+        }
+        
+        // Switch frequency every 8 cycles for FSK
+        if (sine_index % 8 == 0) {
+            use_mark_freq = !use_mark_freq;
+        }
+    }
+}
+
+// Create sine lookup table
+void init_sine_table(void) {
+    for (int i = 0; i < FSK_SINE_STEPS; i++) {
+        // Scale sine wave (0-255) for 8-bit PWM
+        float angle = (2.0 * M_PI * i) / FSK_SINE_STEPS;
+        sine_table[i] = (uint8_t)(127.5 + 127.5 * sin(angle));
+    }
+}
+
+/**
+ * Initialize hardware peripherals
+ * Sets up pins, timers, and other hardware components
+ */
+void init_hardware(void) {
+    // Initialize ultrasonic sensor
+    ultrasonic_init();
+    
+    // Initialize sine table
+    init_sine_table();
+    
+    // Set pin directions for other pins
+    DDRD |= (1 << ALERT_PIN);   // First alert pin as output (PD7/OC1A) - PWM output
+    DDRD |= (1 << ALERT_PIN2);  // Second alert pin as output (PD6) - regular output
+    DDRD &= ~(1 << CAL_BTN);    // Button as input
+    
+    // Initially configure Timer1 but disable PWM output
+    // Configure for Fast PWM mode, 8-bit
+    TCCR1A = (0 << COM1A1) | (0 << COM1A0) | (1 << WGM10);  // Disconnect OC1A initially
+    TCCR1B = (1 << WGM12) | (1 << CS10);    // No prescaler for high frequency
+    
+    // Enable Timer1 Compare Match A interrupt
+    TIMSK1 |= (1 << OCIE1A);
+    
+    // Initially ensure PD7 is low
+    PORTD &= ~(1 << ALERT_PIN);
+    
+    // Configure external interrupt for button
+    EICRA |= (1 << ISC01);                  // Falling edge
+    EIMSK |= (1 << INT0);                   // Enable INT0
+    
+    // Configure Timer0 with prescaler for better timing
+    TCCR0B |= (1 << CS02) | (1 << CS00);    // 1024 prescaler (F_CPU/1024)
+    TIMSK0 |= (1 << TOIE0);                 // Enable overflow interrupt
+    
+    // Init UART at 9600 baud (value 103 for 16MHz clock)
+    init_uart0(103);
+    
+    // Enable global interrupts
+    sei();
+}
+
+// Update init_system to use init_hardware
+void init_system(void) {
+    // Initialize all hardware peripherals
+    init_hardware();
+    
+    // Add any additional system initialization if needed
+    // ...
+}
+
+int main(void) {
+    uint16_t current_distance;
+    uint8_t motion_detected = 0;
+    uint32_t alert_start_time = 0;
+    
+    init_system();
+    
+    // Add delay for serial stability
+    _delay_ms(500);
+    
+    // Send startup messages using fprintf_P with PSTR for flash storage
+    fprintf_P(fio_0, PSTR("Ultrasonic Motion Detector\r\n"));
+    fprintf_P(fio_0, PSTR("-------------------------\r\n"));
+    fprintf_P(fio_0, PSTR("System initialized at %s on %s\r\n"), __TIME__, __DATE__);
+    
+    // Initial calibration
+    expected_distance = ultrasonic_get_distance();
+    fprintf_P(fio_0, PSTR("Initial calibration: %u cm\r\n"), expected_distance);
+    
+    while (1) {
+        // Check for calibration request
+        if (calibrate_flag) {
+            expected_distance = ultrasonic_get_distance();
+            fprintf_P(fio_0, PSTR("RECALIBRATED: %u cm\r\n"), expected_distance);
+            calibrate_flag = 0;
+        }
+        
+        // Measure current distance
+        current_distance = ultrasonic_get_distance();
+        
+        // Report distance periodically
+        static uint8_t report_counter = 0;
+        if (++report_counter >= 5) {
+            fprintf_P(fio_0, PSTR("Distance: %u cm (Baseline: %u cm)\r\n"), 
+                current_distance, expected_distance);
+            report_counter = 0;
+        }
+        
+        // Check for motion
+        if (current_distance > 0 && abs(current_distance - expected_distance) > THRESHOLD_CM) {
+            // Motion detected
+            
+            // Only report motion detection when state changes
+            if (!motion_detected) {
+                motion_detected = 1;
+                alert_start_time = timer_count;
+                
+                // Connect PWM to OC1A pin to enable sinusoidal output
+                TCCR1A |= (1 << COM1A1);
+                
+                // Enable FSK output for PD7
+                fsk_enabled = 1;
+                
+                // Set PD6 high (regular digital output)
+                PORTD |= (1 << ALERT_PIN2);
+                
+                fprintf_P(fio_0, PSTR("MOTION DETECTED! Distance: %u cm (Difference: %d cm)\r\n"), 
+                    current_distance, abs(current_distance - expected_distance));
+            }
+        } else if (motion_detected) {
+            // No motion detected, check if alert duration has passed
+            // With 1024 prescaler, one timer0 overflow takes about 16.384ms at 16MHz
+            // So for 10 seconds: 10000ms / 16.384ms ≈ 610 overflows
+            if ((timer_count - alert_start_time) >= 610) {
+                // Clear motion detected state
+                motion_detected = 0;
+                
+                // Disable FSK output
+                fsk_enabled = 0;
+                
+                // Disconnect PWM from output pin
+                TCCR1A &= ~((1 << COM1A1) | (1 << COM1A0));
+                
+                // Ensure pins are low
+                PORTD &= ~(1 << ALERT_PIN);  // Turn off first alert pin
+                PORTD &= ~(1 << ALERT_PIN2); // Turn off second alert pin
+                
+                fprintf_P(fio_0, PSTR("Motion cleared\r\n"));
+            }
+        }
+        
+        _delay_ms(100);  // Sample rate limit
+    }
+    
+    return 0;
+}
